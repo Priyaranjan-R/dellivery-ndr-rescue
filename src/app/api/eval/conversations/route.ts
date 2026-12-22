@@ -1,8 +1,8 @@
-﻿import { NextRequest, NextResponse } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
 import crypto from "crypto";
 import { buildOpeningMessage, SupportedLang } from "@/lib/agent";
 import { TmsClient } from "@/lib/tms-client";
-import { conversationsStore } from "@/lib/store";
+import { createConversation, appendMessage, appendTimeline } from "@/lib/store";
 
 export async function POST(req: NextRequest) {
   if (process.env.ENABLE_EVAL_HOOKS !== "true") {
@@ -24,25 +24,21 @@ export async function POST(req: NextRequest) {
 
   const opening = buildOpeningMessage(reasonCode, language, customerName);
   const id = crypto.randomUUID();
-  const now = new Date().toISOString();
 
-  conversationsStore.set(id, {
+  await createConversation({
     id,
     awb: body.awb,
     tmsApiKey: body.tms_api_key,
     reasonCode,
     language,
     status: "active",
-    outcome: null,
-    messages: [{ role: "agent", text: opening, masked: opening, at: now }],
-    timeline: [
-      { event_type: "ndr_received", summary: `NDR fetched (${reasonCode})`, at: now },
-      { event_type: "message_sent", summary: `Opening message sent (${language})`, at: now },
-    ],
-    totalTokens: 0,
-    estimatedCostInr: 0,
-    createdAt: now,
   });
+
+  await Promise.all([
+    appendMessage(id, { role: "agent", text: opening, masked: opening }),
+    appendTimeline(body.awb, id, "ndr_received", `NDR fetched (${reasonCode})`),
+    appendTimeline(body.awb, id, "message_sent", `Opening message sent (${language})`),
+  ]);
 
   return NextResponse.json({
     conversation_id: id,

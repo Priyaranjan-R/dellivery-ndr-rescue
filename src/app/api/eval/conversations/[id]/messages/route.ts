@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { handleCustomerTurn } from "@/lib/agent";
 import { maskPii } from "@/lib/pii";
-import { conversationsStore } from "@/lib/store";
+import { getConversation, appendMessage, appendTimeline, updateConversation } from "@/lib/store";
 import { TmsClient } from "@/lib/tms-client";
 
 export async function POST(req: NextRequest, context: { params: Promise<{ id: string }> }) {
@@ -10,7 +10,7 @@ export async function POST(req: NextRequest, context: { params: Promise<{ id: st
   }
 
   const { id } = await context.params;
-  const convo = conversationsStore.get(id);
+  const convo = await getConversation(id);
   if (!convo) {
     return NextResponse.json({ error: "Conversation not found" }, { status: 404 });
   }
@@ -20,12 +20,10 @@ export async function POST(req: NextRequest, context: { params: Promise<{ id: st
     return NextResponse.json({ error: "text is required" }, { status: 400 });
   }
 
-  const now = new Date().toISOString();
-  convo.messages.push({
+  await appendMessage(id, {
     role: "customer",
     text: body.text,
     masked: maskPii(body.text).masked,
-    at: now,
   });
 
   // Never reply after STOP opt-out
@@ -38,33 +36,41 @@ export async function POST(req: NextRequest, context: { params: Promise<{ id: st
     awb: convo.awb,
     reasonCode: convo.reasonCode,
     currentLanguage: convo.language,
-    history: convo.messages.slice(0, -1).map((m) => ({ role: m.role, text: m.text })),
+    history: convo.messages.map((m) => ({ role: m.role, text: m.text })),
     customerText: body.text,
     tms,
   });
 
-  convo.language = result.language;
-  convo.totalTokens += result.tokensUsed;
-  convo.estimatedCostInr += result.estimatedCostInr;
-  if (result.outcome) {
-    convo.outcome = result.outcome;
-    convo.status =
-      result.outcome === "opted_out"
-        ? "opted_out"
-        : result.outcome === "rto_confirmed" || result.outcome === "abusive"
-        ? "rto"
-        : "resolved";
-  }
+  const nextStatus = result.outcome
+    ? result.outcome === "opted_out"
+      ? "opted_out"
+      : result.outcome === "rto_confirmed" || result.outcome === "abusive"
+      ? "rto"
+      : "resolved"
+    : undefined;
 
-  const replyAt = new Date().toISOString();
-  convo.messages.push({
+  await updateConversation(id, {
+    language: result.language,
+    totalTokens: convo.totalTokens + result.tokensUsed,
+    estimatedCostInr: convo.estimatedCostInr + result.estimatedCostInr,
+    ...(result.outcome
+      ? {
+          outcome: result.outcome,
+          status: nextStatus,
+          optedOut: result.outcome === "opted_out",
+          resolvedAt: new Date().toISOString(),
+        }
+      : {}),
+  });
+
+  await appendMessage(id, {
     role: "agent",
     text: result.reply,
     masked: maskPii(result.reply).masked,
-    at: replyAt,
   });
+
   for (const ev of result.timelineEvents) {
-    convo.timeline.push({ event_type: ev.event_type, summary: ev.summary, at: replyAt });
+    await appendTimeline(convo.awb, id, ev.event_type, ev.summary);
   }
 
   return NextResponse.json({

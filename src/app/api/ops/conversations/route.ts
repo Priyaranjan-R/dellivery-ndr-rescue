@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { conversationsStore } from "@/lib/store";
+import { listConversations } from "@/lib/store";
 
 export async function GET(req: NextRequest) {
   const { searchParams } = new URL(req.url);
@@ -7,9 +7,7 @@ export async function GET(req: NextRequest) {
   const language = searchParams.get("language") ?? "";
   const q = (searchParams.get("q") ?? "").trim().toLowerCase();
 
-  const all = Array.from(conversationsStore.values()).sort(
-    (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
-  );
+  const all = await listConversations();
 
   const filtered = all.filter((c) => {
     if (status && c.status !== status) return false;

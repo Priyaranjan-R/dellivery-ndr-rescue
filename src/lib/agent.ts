@@ -1,4 +1,4 @@
-import { maskPii, unmaskPii } from "./pii";
+﻿import { maskPii, unmaskPii } from "./pii";
 import { enforceNoFalsePromises, isAbusiveMessage, isOptOutMessage } from "./safety";
 import { isValidReattemptDateIST, ReattemptSlot, TmsClient } from "./tms-client";
 
@@ -193,7 +193,7 @@ export async function handleCustomerTurn(params: {
 
   const systemPrompt = `You are Dellivery's WhatsApp NDR Rescue agent.
 Failure reason: ${reasonCode}
-Reply language: ${language} (use Devanagari for "hi", Tamil script for "ta", Roman Hindi+English for "hinglish", English for "en").
+Reply language: ${language} (use Devanagari for "hi", Tamil script for "ta", strictly Roman script/English letters only with zero Devanagari for "hinglish", English for "en").
 Valid IST re-attempt dates (excluding Sundays): ${getValidDatesHintIST()}.
 Rules:
 - NEVER promise refunds, discounts, coupons, cashback, or free delivery.

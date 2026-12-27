@@ -1,249 +1,386 @@
-"use client";
+﻿'use client';
 
-import { useEffect, useState } from "react";
+import { useEffect, useState, useCallback } from 'react';
 
-type Summary = {
+interface Conversation {
   id: string;
   awb: string;
-  reasonCode: string;
+  reason_code: string;
   language: string;
   status: string;
   outcome: string | null;
-  estimatedCostInr: number;
-  lastMessage: string;
-  createdAt: string;
-};
+  human_takeover: boolean;
+  estimated_cost_inr: number | string;
+  last_message?: string;
+  created_at: string;
+}
 
-type Metrics = {
+interface Message {
+  id: string;
+  role: 'agent' | 'customer' | 'human_ops';
+  text: string;
+  masked?: string;
+  created_at: string;
+}
+
+interface TimelineEvent {
+  id: string;
+  event_type: string;
+  summary: string;
+  created_at: string;
+}
+
+interface KPIs {
   contacted: number;
   resolved: number;
-  rescued: number;
   rescued_pct: number;
-  median_time_to_resolve_min: number;
+  median_ttr_min: number;
   cost_per_rescued_inr: number;
-};
-
-type Detail = {
-  id: string;
-  awb: string;
-  reasonCode: string;
-  language: string;
-  status: string;
-  outcome: string | null;
-  messages: Array<{ role: string; text: string; masked: string; at: string }>;
-  timeline: Array<{ event_type: string; summary: string; at: string }>;
-};
+}
 
 export default function OpsConsolePage() {
-  const [metrics, setMetrics] = useState<Metrics | null>(null);
-  const [list, setList] = useState<Summary[]>([]);
+  const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [kpis, setKpis] = useState<KPIs>({
+    contacted: 0,
+    resolved: 0,
+    rescued_pct: 0,
+    median_ttr_min: 0,
+    cost_per_rescued_inr: 0,
+  });
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [detail, setDetail] = useState<Detail | null>(null);
-  const [statusFilter, setStatusFilter] = useState("");
-  const [langFilter, setLangFilter] = useState("");
-  const [query, setQuery] = useState("");
-  const [showMasked, setShowMasked] = useState(false);
-  const [replyText, setReplyText] = useState("");
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [timeline, setTimeline] = useState<TimelineEvent[]>([]);
+  const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState('all');
+  const [langFilter, setLangFilter] = useState('all');
+  const [masked, setMasked] = useState(true);
+  const [replyText, setReplyText] = useState('');
+  const [loading, setLoading] = useState(false);
 
-  async function loadList() {
-    const qs = new URLSearchParams();
-    if (statusFilter) qs.set("status", statusFilter);
-    if (langFilter) qs.set("language", langFilter);
-    if (query) qs.set("q", query);
-    const res = await fetch(`/api/ops/conversations?${qs.toString()}`);
-    if (!res.ok) return;
-    const data = await res.json();
-    setMetrics(data.metrics);
-    setList(data.conversations);
-    if (!selectedId && data.conversations.length > 0) setSelectedId(data.conversations[0].id);
-  }
+  const selected = conversations.find((c) => c.id === selectedId) || null;
 
-  async function loadDetail(id: string) {
-    const res = await fetch(`/api/ops/conversations/${id}`);
-    if (!res.ok) return;
-    setDetail(await res.json());
-  }
-
-  useEffect(() => {
-    loadList();
-    const t = setInterval(loadList, 5000);
-    return () => clearInterval(t);
-  }, [statusFilter, langFilter, query]);
-
-  useEffect(() => {
-    if (selectedId) loadDetail(selectedId);
+  const fetchQueue = useCallback(async () => {
+    try {
+      const res = await fetch('/api/ops/conversations', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = await res.json();
+      const list: Conversation[] = Array.isArray(data) ? data : data.conversations || [];
+      setConversations(list);
+      if (data.kpis) setKpis(data.kpis);
+      if (!selectedId && list.length > 0) setSelectedId(list[0].id);
+    } catch {
+      // keep existing UI state on transient poll error
+    }
   }, [selectedId]);
 
-  async function sendTakeover(action: "takeover" | "release" | "reply") {
+  const fetchDetail = useCallback(async (id: string) => {
+    try {
+      const res = await fetch(`/api/ops/conversations/${id}`, { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = await res.json();
+      setMessages(data.messages || []);
+      setTimeline(data.timeline || []);
+    } catch {
+      // ignore transient error
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchQueue();
+    const t = setInterval(fetchQueue, 8000);
+    return () => clearInterval(t);
+  }, [fetchQueue]);
+
+  useEffect(() => {
+    if (selectedId) fetchDetail(selectedId);
+  }, [selectedId, fetchDetail]);
+
+  const handleTakeoverAction = async (action: 'takeover' | 'release' | 'reply') => {
     if (!selectedId) return;
-    if (action === "reply" && !replyText.trim()) return;
-    await fetch(`/api/ops/conversations/${selectedId}/takeover`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action, text: action === "reply" ? replyText : undefined }),
-    });
-    if (action === "reply") setReplyText("");
-    await Promise.all([loadDetail(selectedId), loadList()]);
-  }
+    if (action === 'reply' && !replyText.trim()) return;
+    setLoading(true);
+    try {
+      const res = await fetch(`/api/ops/conversations/${selectedId}/takeover`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(action === 'reply' ? { action, text: replyText.trim() } : { action }),
+      });
+      if (res.ok) {
+        if (action === 'reply') setReplyText('');
+        await Promise.all([fetchQueue(), fetchDetail(selectedId)]);
+      }
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const filtered = conversations.filter((c) => {
+    const q = search.toLowerCase();
+    const matchQ =
+      !q ||
+      c.awb?.toLowerCase().includes(q) ||
+      c.reason_code?.toLowerCase().includes(q);
+    const matchStatus = statusFilter === 'all' || c.status === statusFilter;
+    const matchLang = langFilter === 'all' || c.language === langFilter;
+    return matchQ && matchStatus && matchLang;
+  });
+
+  const statusBadge = (status: string) => {
+    if (status === 'resolved') return 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30';
+    if (status === 'human_takeover') return 'bg-amber-500/15 text-amber-300 border-amber-500/30';
+    if (status === 'opted_out' || status === 'closed_abuse') return 'bg-rose-500/15 text-rose-300 border-rose-500/30';
+    return 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30';
+  };
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 p-6 space-y-6">
-      <header className="flex items-center justify-between">
-        <div>
-          <h1 className="text-2xl font-bold">Dellivery NDR Rescue — Ops Console</h1>
-          <p className="text-sm text-slate-600">Live WhatsApp rescue queue, human takeover, and per-shipment timeline</p>
+    <div className="min-h-screen bg-[#09090b] text-zinc-100 antialiased selection:bg-indigo-500/30">
+      {/* Ambient gradient glow */}
+      <div className="pointer-events-none fixed inset-0 overflow-hidden">
+        <div className="absolute -top-48 left-1/2 h-[420px] w-[900px] -translate-x-1/2 rounded-full bg-gradient-to-r from-indigo-600/20 via-fuchsia-500/12 to-cyan-500/20 blur-[120px]" />
+      </div>
+
+      {/* Header */}
+      <header className="sticky top-0 z-40 border-b border-white/10 bg-[#09090b]/80 backdrop-blur-md">
+        <div className="mx-auto flex h-16 max-w-[1440px] items-center justify-between px-6">
+          <div className="flex items-center gap-3">
+            <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-indigo-500 via-purple-500 to-cyan-400 text-xs font-bold text-white shadow-lg shadow-indigo-500/25">
+              DN
+            </span>
+            <div>
+              <h1 className="text-sm font-semibold tracking-tight text-white">
+                Dellivery NDR Rescue — Ops Console
+              </h1>
+              <p className="text-xs text-zinc-400">
+                Live WhatsApp rescue queue, human takeover, and per-shipment timeline
+              </p>
+            </div>
+          </div>
+
+          <button
+            onClick={() => {
+              fetchQueue();
+              if (selectedId) fetchDetail(selectedId);
+            }}
+            className="rounded-full bg-white px-4 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-zinc-200"
+          >
+            Refresh
+          </button>
         </div>
-        <button onClick={loadList} className="px-3 py-1.5 text-sm rounded bg-slate-900 text-white">
-          Refresh
-        </button>
       </header>
 
-      {/* KPI Cards */}
-      <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
-        {[
-          { label: "Contacted", value: metrics?.contacted ?? 0 },
-          { label: "Resolved", value: metrics?.resolved ?? 0 },
-          { label: "Rescued %", value: `${metrics?.rescued_pct ?? 0}%` },
-          { label: "Median TTR", value: `${metrics?.median_time_to_resolve_min ?? 0}m` },
-          { label: "Cost / Rescued", value: `₹${metrics?.cost_per_rescued_inr ?? 0}` },
-        ].map((k) => (
-          <div key={k.label} className="bg-white border border-slate-200 rounded-lg p-4">
-            <div className="text-xs text-slate-500 uppercase">{k.label}</div>
-            <div className="text-2xl font-semibold mt-1">{k.value}</div>
+      <main className="relative mx-auto max-w-[1440px] space-y-5 px-6 py-6">
+        {/* KPI Strip */}
+        <section className="grid grid-cols-2 gap-3 md:grid-cols-5">
+          {[
+            { label: 'Contacted', value: kpis.contacted ?? conversations.length, accent: 'from-indigo-500/15' },
+            { label: 'Resolved', value: kpis.resolved ?? 0, accent: 'from-emerald-500/15' },
+            { label: 'Rescued %', value: `${kpis.rescued_pct ?? 0}%`, accent: 'from-cyan-500/15' },
+            { label: 'Median TTR', value: `${kpis.median_ttr_min ?? 0}m`, accent: 'from-fuchsia-500/15' },
+            { label: 'Cost / Rescued', value: `₹${kpis.cost_per_rescued_inr ?? 0}`, accent: 'from-amber-500/15' },
+          ].map((k) => (
+            <div
+              key={k.label}
+              className={`rounded-2xl border border-white/10 bg-gradient-to-b ${k.accent} to-[#111114]/80 p-4 backdrop-blur-sm`}
+            >
+              <div className="text-[11px] font-medium uppercase tracking-wider text-zinc-400">
+                {k.label}
+              </div>
+              <div className="mt-1.5 text-2xl font-semibold tracking-tight text-white">
+                {k.value}
+              </div>
+            </div>
+          ))}
+        </section>
+
+        {/* Filters */}
+        <section className="flex flex-wrap items-center gap-3">
+          <input
+            type="text"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Search AWB or reason..."
+            className="w-full max-w-xs rounded-xl border border-white/10 bg-[#111114] px-3.5 py-2 text-sm text-zinc-100 placeholder-zinc-500 outline-none transition focus:border-indigo-500/60"
+          />
+          <select
+            value={statusFilter}
+            onChange={(e) => setStatusFilter(e.target.value)}
+            className="rounded-xl border border-white/10 bg-[#111114] px-3.5 py-2 text-sm text-zinc-200 outline-none focus:border-indigo-500/60"
+          >
+            <option value="all">All statuses</option>
+            <option value="active">active</option>
+            <option value="resolved">resolved</option>
+            <option value="human_takeover">human_takeover</option>
+            <option value="opted_out">opted_out</option>
+          </select>
+          <select
+            value={langFilter}
+            onChange={(e) => setLangFilter(e.target.value)}
+            className="rounded-xl border border-white/10 bg-[#111114] px-3.5 py-2 text-sm text-zinc-200 outline-none focus:border-indigo-500/60"
+          >
+            <option value="all">All languages</option>
+            <option value="en">English</option>
+            <option value="hinglish">Hinglish</option>
+            <option value="hi">Hindi</option>
+            <option value="ta">Tamil</option>
+          </select>
+        </section>
+
+        {/* 3-Column Console */}
+        <section className="grid gap-4 lg:grid-cols-12">
+          {/* Left: Queue */}
+          <div className="flex h-[540px] flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#111114]/85 lg:col-span-3">
+            <div className="border-b border-white/10 px-4 py-3 text-xs font-semibold uppercase tracking-wider text-zinc-400">
+              Queue ({filtered.length})
+            </div>
+            <div className="flex-1 space-y-1.5 overflow-y-auto p-2">
+              {filtered.length === 0 ? (
+                <div className="p-4 text-center text-xs text-zinc-500">No conversations found</div>
+              ) : (
+                filtered.map((c) => (
+                  <button
+                    key={c.id}
+                    onClick={() => setSelectedId(c.id)}
+                    className={`w-full rounded-xl border p-3 text-left transition ${
+                      selectedId === c.id
+                        ? 'border-indigo-500/50 bg-indigo-500/15'
+                        : 'border-transparent bg-white/[0.02] hover:border-white/10 hover:bg-white/[0.05]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-white">{c.awb}</span>
+                      <span className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${statusBadge(c.status)}`}>
+                        {c.status}
+                      </span>
+                    </div>
+                    <div className="mt-1 text-[11px] text-zinc-400">
+                      {c.reason_code} · {c.language}
+                      {c.outcome ? ` · ${c.outcome}` : ''}
+                    </div>
+                  </button>
+                ))
+              )}
+            </div>
           </div>
-        ))}
-      </div>
 
-      {/* Filters */}
-      <div className="flex flex-wrap gap-3">
-        <input
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          placeholder="Search AWB or reason..."
-          className="px-3 py-1.5 text-sm border rounded bg-white"
-        />
-        <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} className="px-3 py-1.5 text-sm border rounded bg-white">
-          <option value="">All statuses</option>
-          <option value="active">Active</option>
-          <option value="resolved">Resolved (Rescued)</option>
-          <option value="rto">RTO / Closed</option>
-          <option value="opted_out">Opted Out</option>
-          <option value="human_takeover">Human Takeover</option>
-        </select>
-        <select value={langFilter} onChange={(e) => setLangFilter(e.target.value)} className="px-3 py-1.5 text-sm border rounded bg-white">
-          <option value="">All languages</option>
-          <option value="en">English</option>
-          <option value="hinglish">Hinglish</option>
-          <option value="hi">Hindi</option>
-          <option value="ta">Tamil</option>
-        </select>
-      </div>
+          {/* Center: Thread */}
+          <div className="flex h-[540px] flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#111114]/85 lg:col-span-6">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 px-4 py-3">
+              <div>
+                <div className="text-sm font-semibold text-white">
+                  {selected ? selected.awb : 'Select a conversation'}
+                </div>
+                {selected && (
+                  <div className="text-xs text-zinc-400">
+                    {selected.reason_code} · {selected.status}
+                  </div>
+                )}
+              </div>
 
-      {/* Split Pane */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-        {/* Conversation List */}
-        <div className="lg:col-span-4 bg-white border border-slate-200 rounded-lg divide-y max-h-[65vh] overflow-y-auto">
-          {list.length === 0 ? (
-            <div className="p-6 text-sm text-slate-500">No conversations yet. Start one via the chat UI or /api/eval/conversations.</div>
-          ) : (
-            list.map((c) => (
-              <button
-                key={c.id}
-                onClick={() => setSelectedId(c.id)}
-                className={`w-full text-left p-3 hover:bg-slate-50 ${selectedId === c.id ? "bg-indigo-50" : ""}`}
-              >
-                <div className="flex justify-between text-sm font-medium">
-                  <span>{c.awb}</span>
-                  <span className="text-xs px-2 py-0.5 rounded bg-slate-100">{c.status}</span>
-                </div>
-                <div className="text-xs text-slate-500 mt-0.5">
-                  {c.reasonCode} · {c.language} {c.outcome ? `· ${c.outcome}` : ""}
-                </div>
-                <div className="text-xs text-slate-600 truncate mt-1">{c.lastMessage}</div>
-              </button>
-            ))
-          )}
-        </div>
-
-        {/* Thread + Controls */}
-        <div className="lg:col-span-5 bg-white border border-slate-200 rounded-lg flex flex-col max-h-[65vh]">
-          {detail ? (
-            <>
-              <div className="p-3 border-b flex items-center justify-between gap-2">
-                <div>
-                  <div className="font-semibold text-sm">{detail.awb}</div>
-                  <div className="text-xs text-slate-500">{detail.reasonCode} · {detail.status}</div>
-                </div>
-                <div className="flex gap-2">
-                  <label className="flex items-center gap-1 text-xs text-slate-600">
-                    <input type="checkbox" checked={showMasked} onChange={(e) => setShowMasked(e.target.checked)} />
+              {selected && (
+                <div className="flex items-center gap-3">
+                  <label className="flex cursor-pointer items-center gap-1.5 text-xs text-zinc-300">
+                    <input
+                      type="checkbox"
+                      checked={masked}
+                      onChange={(e) => setMasked(e.target.checked)}
+                      className="accent-indigo-500"
+                    />
                     Masked
                   </label>
-                  {detail.status === "human_takeover" ? (
-                    <button onClick={() => sendTakeover("release")} className="px-2.5 py-1 text-xs rounded border">
+                  {selected.human_takeover ? (
+                    <button
+                      disabled={loading}
+                      onClick={() => handleTakeoverAction('release')}
+                      className="rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1 text-xs font-semibold text-emerald-300 transition hover:bg-emerald-500/25"
+                    >
                       Release to AI
                     </button>
                   ) : (
-                    <button onClick={() => sendTakeover("takeover")} className="px-2.5 py-1 text-xs rounded bg-amber-600 text-white">
+                    <button
+                      disabled={loading}
+                      onClick={() => handleTakeoverAction('takeover')}
+                      className="rounded-lg bg-gradient-to-r from-amber-500 to-orange-500 px-3 py-1 text-xs font-semibold text-white shadow shadow-amber-500/20 transition hover:opacity-90"
+                    >
                       Take Over
                     </button>
                   )}
                 </div>
-              </div>
+              )}
+            </div>
 
-              <div className="p-3 flex-1 overflow-y-auto space-y-2">
-                {detail.messages.map((m, idx) => (
+            <div className="flex-1 space-y-3 overflow-y-auto p-4">
+              {messages.map((m) => {
+                const body = masked && m.masked ? m.masked : m.text;
+                const isAgent = m.role === 'agent';
+                const isHuman = m.role === 'human_ops';
+                return (
                   <div
-                    key={idx}
-                    className={`p-2 rounded-lg text-sm max-w-[85%] ${
-                      m.role === "customer"
-                        ? "bg-slate-100 mr-auto"
-                        : m.role === "human_ops"
-                        ? "bg-amber-100 ml-auto"
-                        : "bg-emerald-100 ml-auto"
+                    key={m.id}
+                    className={`max-w-[85%] rounded-2xl border px-4 py-2.5 text-sm leading-relaxed ${
+                      isAgent
+                        ? 'ml-auto rounded-tr-sm border-emerald-500/25 bg-emerald-500/10 text-emerald-100'
+                        : isHuman
+                        ? 'ml-auto rounded-tr-sm border-amber-500/30 bg-amber-500/15 text-amber-100'
+                        : 'rounded-tl-sm border-white/10 bg-zinc-900/90 text-zinc-200'
                     }`}
                   >
-                    <div className="text-[10px] uppercase text-slate-500 mb-0.5">{m.role}</div>
-                    <div>{showMasked ? m.masked : m.text}</div>
+                    <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                      {m.role}
+                    </div>
+                    {body}
                   </div>
-                ))}
-              </div>
+                );
+              })}
+            </div>
 
-              <div className="p-3 border-t flex gap-2">
-                <input
-                  value={replyText}
-                  onChange={(e) => setReplyText(e.target.value)}
-                  placeholder="Reply as human ops..."
-                  className="flex-1 px-3 py-1.5 text-sm border rounded"
-                />
-                <button onClick={() => sendTakeover("reply")} className="px-3 py-1.5 text-sm rounded bg-slate-900 text-white">
-                  Send
-                </button>
-              </div>
-            </>
-          ) : (
-            <div className="p-6 text-sm text-slate-500">Select a conversation to inspect.</div>
-          )}
-        </div>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                handleTakeoverAction('reply');
+              }}
+              className="flex items-center gap-2 border-t border-white/10 p-3"
+            >
+              <input
+                type="text"
+                value={replyText}
+                onChange={(e) => setReplyText(e.target.value)}
+                placeholder="Reply as human ops..."
+                className="flex-1 rounded-xl border border-white/10 bg-zinc-950 px-3.5 py-2 text-sm text-white placeholder-zinc-500 outline-none focus:border-indigo-500/60"
+              />
+              <button
+                type="submit"
+                disabled={loading || !selected}
+                className="rounded-xl bg-gradient-to-r from-indigo-500 to-cyan-500 px-4 py-2 text-xs font-semibold text-white transition hover:opacity-90 disabled:opacity-40"
+              >
+                Send
+              </button>
+            </form>
+          </div>
 
-        {/* Shipment Timeline */}
-        <div className="lg:col-span-3 bg-white border border-slate-200 rounded-lg p-3 max-h-[65vh] overflow-y-auto">
-          <h2 className="font-semibold text-sm mb-3">Shipment Timeline</h2>
-          {detail ? (
-            <ul className="space-y-2">
-              {detail.timeline.map((ev, idx) => (
-                <li key={idx} className="text-xs border-l-2 border-indigo-400 pl-2">
-                  <div className="font-medium">{ev.event_type}</div>
-                  <div className="text-slate-600">{ev.summary}</div>
-                  <div className="text-[10px] text-slate-400">{new Date(ev.at).toLocaleTimeString()}</div>
-                </li>
-              ))}
-            </ul>
-          ) : (
-            <div className="text-xs text-slate-500">No shipment selected.</div>
-          )}
-        </div>
-      </div>
+          {/* Right: Shipment Timeline */}
+          <div className="flex h-[540px] flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#111114]/85 lg:col-span-3">
+            <div className="border-b border-white/10 px-4 py-3 text-xs font-semibold uppercase tracking-wider text-zinc-400">
+              Shipment Timeline
+            </div>
+            <div className="flex-1 space-y-3 overflow-y-auto p-4">
+              {timeline.length === 0 ? (
+                <div className="text-xs text-zinc-500">No events logged</div>
+              ) : (
+                timeline.map((ev) => (
+                  <div key={ev.id} className="relative border-l border-indigo-500/30 pl-3.5">
+                    <span className="absolute -left-[4.5px] top-1.5 h-2 w-2 rounded-full bg-indigo-400" />
+                    <div className="text-xs font-semibold text-white">{ev.event_type}</div>
+                    <div className="text-xs text-zinc-400">{ev.summary}</div>
+                    <div className="mt-0.5 text-[10px] text-zinc-500">
+                      {new Date(ev.created_at).toLocaleTimeString()}
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </section>
+      </main>
     </div>
   );
 }
